@@ -47,11 +47,12 @@ if (books.has("song of solomon")) books.set("song of songs", books.get("song of 
 
 const alt = [...books.keys()]
   .sort((a, b) => b.length - a.length)
-  .map((b) => b.replace(/ /g, "\\s+"))
+  .map((b) => b.replace(/ /g, "[ \\t]+"))
   .join("|");
+const NUM_BOOK_AFTER = "(?![ \\t]+(?:Samuel|Kings|Chronicles|Corinthians|Thessalonians|Timothy|Peter|John)\\b)";
 // Book C, Book C:V, Book C:V-V, Book C-C (hyphen or en dash)
 const REF = new RegExp(
-  `\\b(${alt})\\s+(\\d{1,3})(?::(\\d{1,3})(?:\\s*[-–]\\s*\\d{1,3}(?!\\s*:))?|\\s*[-–]\\s*\\d{1,3}(?!\\s*:))?(?![\\d:])`,
+  `\\b(${alt})[ \\t]+(\\d{1,3})(?::(\\d{1,3})(?:[ \\t]*[-–][ \\t]*\\d{1,3}${NUM_BOOK_AFTER}(?![ \\t]*:))?|[ \\t]*[-–][ \\t]*\\d{1,3}${NUM_BOOK_AFTER}(?![ \\t]*:))?(?![\\d:])`,
   "gi",
 );
 // Pieces of a line that must not be touched

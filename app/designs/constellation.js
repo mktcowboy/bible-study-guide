@@ -13,8 +13,8 @@
   --panel: rgba(9, 13, 26, 0.8);
   --panel-solid: #0a0f1e;
   --line: rgba(200, 212, 255, 0.1);
-  --link-edge: rgba(190, 205, 255, 0.055);
-  --link-dim: rgba(190, 205, 255, 0.012);
+  --link-edge: rgba(190, 205, 255, 0.13);
+  --link-dim: rgba(190, 205, 255, 0.025);
   --link-hi: rgba(244, 200, 120, 0.72);
   --c-books: #f2c46d;
   --c-people: #82b4ff;
@@ -42,8 +42,8 @@
   --faint: #a0947f;
   --line: rgba(70, 55, 30, 0.14);
   --accent: #96690c;
-  --link-edge: rgba(92, 72, 40, 0.085);
-  --link-dim: rgba(92, 72, 40, 0.035);
+  --link-edge: rgba(92, 72, 40, 0.14);
+  --link-dim: rgba(92, 72, 40, 0.04);
   --link-hi: rgba(150, 105, 12, 0.8);
   --c-books: #a8790f;
   --c-people: #2d5aa8;
@@ -199,57 +199,6 @@
     });
   }
 
-  // ---------- Forces ----------
-  function clusterForce(centers) {
-    let nodes = [];
-    const f = (alpha) => {
-      if (S && S.local) return;
-      for (const n of nodes) {
-        const c = centers[n.g] || [0, 0];
-        // Hubs anchor their constellation; leaves mostly follow their links
-        const s = (0.035 + 0.055 * bright(n)) * alpha;
-        n.vx += (c[0] - n.x) * s;
-        n.vy += (c[1] - n.y) * s;
-      }
-    };
-    f.initialize = (ns) => (nodes = ns);
-    return f;
-  }
-
-  function collideForce(radius, rand) {
-    let nodes = [];
-    const pad = 2.2;
-    const rr = (n) => radius(n) * 0.85 + pad;
-    const f = () => {
-      const C = 36, grid = new Map();
-      for (const n of nodes) {
-        const key = Math.floor(n.x / C) + "," + Math.floor(n.y / C);
-        (grid.get(key) || grid.set(key, []).get(key)).push(n);
-      }
-      for (const n of nodes) {
-        const gx = Math.floor(n.x / C), gy = Math.floor(n.y / C), rn = rr(n);
-        for (let i = -1; i <= 1; i++)
-          for (let j = -1; j <= 1; j++) {
-            const cell = grid.get(gx + i + "," + (gy + j));
-            if (!cell) continue;
-            for (const m of cell) {
-              if (m.index <= n.index) continue;
-              let dx = m.x - n.x, dy = m.y - n.y;
-              const min = rn + rr(m);
-              let d2 = dx * dx + dy * dy;
-              if (d2 >= min * min) continue;
-              if (!d2) { dx = rand() - 0.5; dy = rand() - 0.5; d2 = dx * dx + dy * dy; }
-              const d = Math.sqrt(d2), push = ((min - d) / d) * 0.5;
-              n.x -= dx * push; n.y -= dy * push;
-              m.x += dx * push; m.y += dy * push;
-            }
-          }
-      }
-    };
-    f.initialize = (ns) => (nodes = ns);
-    return f;
-  }
-
   // ---------- Design ----------
   window.DESIGNS.constellation = {
     label: "Constellation",
@@ -261,25 +210,12 @@
     },
 
     setup(api) {
-      const { G, nodes, adj, rand, CLUSTERS } = api;
+      const { G, nodes, adj, rand } = api;
       S = api.state;
 
       const real = nodes.filter((n) => n.g !== "Home");
       dMax = Math.max(1, ...real.map((n) => n.d || 0));
       hubs = new Set([...real].sort((a, b) => b.d - a.d).slice(0, 25).map((n) => n.id));
-
-      // Constellation centers: the app's cluster map spread wider, so groups mingle at the edges
-      const centers = {};
-      for (const [g, c] of Object.entries(CLUSTERS)) centers[g] = [c[0] * 1.2, c[1] * 1.2];
-
-      // Organic start: a wide, soft scatter around each center (skipped when the build shipped a layout)
-      for (const n of S.prelaid ? [] : nodes) {
-        const c = centers[n.g] || [0, 0];
-        const a = rand() * 2 * Math.PI, d = Math.sqrt(rand()) * 300;
-        n.x = c[0] + Math.cos(a) * d;
-        n.y = c[1] + Math.sin(a) * d;
-        n.vx = n.vy = 0;
-      }
 
       // Background stars (deterministic)
       sky = [];
@@ -293,29 +229,25 @@
         });
       }
 
-      const deg = (id) => (adj.get(id) ? adj.get(id).size : 1) || 1;
-      G.d3Force("charge").strength(-34).distanceMax(260);
+      // The overview already has coordinates. Only the local graph runs these forces.
+      G.d3Force("charge").theta(1.2).strength(() => -120 * S.spread);
       G.d3Force("link")
-        .distance((l) => (l.source.g === l.target.g ? 30 : 54))
-        .strength((l) => {
-          const w = 1 / Math.sqrt(Math.min(deg(l.source.id), deg(l.target.id)));
-          if (S.local) return 0.7 * w;
-          return l.source.g === l.target.g ? 0.34 * w : 0.1 * w;
-        });
-      G.d3Force("cluster", clusterForce(centers));
-      G.d3Force("collide", collideForce(api.radius, rand));
+        .distance(l => (l.source.g === l.target.g ? 40 : 70) * Math.sqrt(S.spread))
+        .strength(() => 0.4 / Math.sqrt(S.spread));
     },
 
     drawNode(n, ctx, k, s) {
       const dark = s.theme !== "light";
       const r = s.r, b = bright(n), dpr = DPR();
       // On paper there is no glow to carry a star, so the ink dot itself runs larger
-      const core = dark ? Math.max(r * (0.42 + 0.2 * b), 0.75 / k) : Math.max(r * (0.6 + 0.25 * b), 1.3 / k);
+      const core = dark
+        ? Math.max(r * (0.5 + 0.2 * b), (0.55 + 0.65 * S.dotScale) / k)
+        : Math.max(r * (0.6 + 0.25 * b), (0.7 + 0.7 * S.dotScale) / k);
       const coreHalf = core * CORE_EXT;
       const coreCv = coreSprite(s.color, dark, bucket(coreHalf * 2 * k * dpr));
 
-      if (!s.lit) {
-        ctx.globalAlpha = 0.1;
+      if (!s.lit && !s.focal) {
+        ctx.globalAlpha = 0.18;
         blit(ctx, coreCv, n.x, n.y, coreHalf);
         return;
       }
@@ -345,52 +277,30 @@
       }
     },
 
-    // All links in three batched paths (plain, dimmed, highlighted) instead of one stroke per link
+    // Skip the faint web during gestures. Keep the active connections visible.
     drawLinks(ctx, k, s) {
-      const base = [], hi = [];
-      for (const l of s.links) {
-        const a = l.source, b = l.target;
-        if (a.x == null || b.x == null) continue;
-        (s.hiLinks.has(l) ? hi : base).push(a.x, a.y, b.x, b.y);
-      }
-      const stroke = (pts, style, width, alpha) => {
-        if (!pts.length) return;
+      const {left, right, top, bottom} = s.bounds;
+      const outside = n => n.x < left || n.x > right || n.y < top || n.y > bottom;
+      const stroke = (links, style, width, opacity) => {
         ctx.beginPath();
-        for (let i = 0; i < pts.length; i += 4) { ctx.moveTo(pts[i], pts[i + 1]); ctx.lineTo(pts[i + 2], pts[i + 3]); }
-        ctx.globalAlpha = alpha;
+        for (const l of links) {
+          const a = l.source, b = l.target;
+          if (!s.dim && outside(a) && outside(b)) continue;
+          if ((a.x < left && b.x < left) || (a.x > right && b.x > right) ||
+              (a.y < top && b.y < top) || (a.y > bottom && b.y > bottom)) continue;
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+        }
+        ctx.globalAlpha = opacity;
         ctx.strokeStyle = style;
-        ctx.lineWidth = width;
+        ctx.lineWidth = width / k;
         ctx.stroke();
       };
-      if (s.dim) stroke(base, s.edgeDim || "rgba(190,205,255,0.012)", 0.5 / k, 1);
-      else {
-        // Zoomed out, the web of links turns to haze; let it emerge as you zoom in
-        const floor = s.theme === "light" ? 0.3 : 0.18;
-        stroke(base, s.edge, 0.55 / k, Math.max(floor, Math.min(1, (k - 0.35) / 1.4)));
+      if (!s.moving && !s.dim) stroke(s.links, s.edge, 0.65, Math.min(1, 0.48 + k * 0.25));
+      if (s.hiLinks.size) {
+        const opacity = Math.min(1, Math.sqrt(32 / s.hiLinks.size));
+        stroke(s.hiLinks, s.edgeHi, 1.25, opacity);
       }
-      stroke(hi, s.edgeHi, 1 / k, 1);
-    },
-
-    drawLink(l, ctx, k, s) {
-      const a = l.source, b = l.target;
-      if (b.x == null) return;
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      if (s.hi) {
-        ctx.strokeStyle = s.color;
-        ctx.lineWidth = 1 / k;
-      } else if (s.dim) {
-        ctx.strokeStyle = (S && S.edgeDim) || "rgba(190,205,255,0.012)";
-        ctx.lineWidth = 0.5 / k;
-      } else {
-        // Zoomed out, the web of links turns to haze; let it emerge as you zoom in
-        const floor = s.theme === "light" ? 0.3 : 0.18;
-        ctx.globalAlpha = Math.max(floor, Math.min(1, (k - 0.35) / 1.4));
-        ctx.strokeStyle = s.color;
-        ctx.lineWidth = 0.55 / k;
-      }
-      ctx.stroke();
     },
 
     drawBackground(ctx, k, api) {

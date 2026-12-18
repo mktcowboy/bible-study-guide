@@ -70,7 +70,7 @@ body {
 button { font: inherit; color: inherit; }
 svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
-#graph { position: fixed; inset: 0; }
+#graph { position: fixed; inset: 0; overflow: hidden; }
 #graph canvas { display: block; }
 
 /* ---------- HUD ---------- */
@@ -85,6 +85,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
   box-shadow: var(--shadow);
 }
 .hud-top {
+  z-index: 8;
   top: 16px; left: 16px;
   width: min(380px, calc(100vw - 32px));
   padding: 14px 14px 12px;
@@ -177,6 +178,28 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
 body.reading .hint { opacity: 0; }
 @media (max-width: 1100px) { .hint { display: none; } }
 
+/* Keep the sliders inside the portion of the graph left by the reader. */
+.spacing {
+  bottom: calc(var(--legend-height, 48px) + 24px); left: 16px;
+  display: flex; align-items: center; gap: 14px; padding: 5px 12px;
+  width: min(452px, calc(100% - 32px)); font-size: 12px;
+}
+.spacing label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.spacing input { flex: 1; min-width: 0; height: 32px; accent-color: var(--accent); margin: 0; cursor: pointer; }
+.spacing button { padding: 6px 2px; border: 0; background: none; color: var(--accent); cursor: pointer; }
+.spacing button:hover { text-decoration: underline; }
+:root[data-embed] .spacing { display: none; }
+@media (min-width: 761px) {
+  body.reading .spacing, body.reading .hud-top { max-width: calc(100vw - var(--reader-w) - 100px); }
+}
+@media (max-width: 760px) {
+  .spacing { left: 10px; bottom: calc(var(--legend-height, 48px) + 18px); width: calc(100% - 20px); gap: 10px; }
+  body.reading .spacing, body.reading .hud-legend, body.reading .brand { display: none; }
+  body.reading .hud-top { padding: 5px; }
+  body.reading .search { margin: 0; }
+  body.reading .hud-tools { flex-wrap: wrap-reverse; max-height: 35vh; }
+}
+
 /* ---------- Reader ---------- */
 #reader {
   position: fixed; z-index: 6;
@@ -195,6 +218,9 @@ body.reading .hint { opacity: 0; }
 #reader[hidden] { display: flex; visibility: hidden; }
 body.reading #reader { transform: none; visibility: visible; }
 body.reading .hud-tools { right: calc(var(--reader-w) + 24px); }
+@media (min-width: 761px) {
+  body.reading .hud-legend { max-width: calc(100vw - var(--reader-w) - 40px); }
+}
 
 .reader-bar {
   display: flex; align-items: center; gap: 10px;
@@ -207,7 +233,7 @@ button.icon { width: 34px; height: 34px; border: 0; border-radius: 8px; backgrou
 button.icon:hover { background: var(--line); color: var(--text); }
 button.icon svg { width: 18px; height: 18px; }
 
-.reader-scroll { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 8px 30px 40px; scroll-behavior: smooth; }
+.reader-scroll { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 8px 30px 40px; }
 
 #article { font: 16.5px/1.68 var(--serif); }
 #article h1.title { font: 600 40px/1.08 var(--display); margin: 18px 0 10px; letter-spacing: -0.005em; }
@@ -304,13 +330,32 @@ button.icon svg { width: 18px; height: 18px; }
   .hud-legend::-webkit-scrollbar { display: none; }
   .hint { display: none; }
   #reader {
-    top: auto; left: 0; right: 0; bottom: 0; width: 100%; height: 78vh;
+    top: auto; left: 0; right: 0; bottom: 0; width: 100%; height: 64vh;
     border-radius: 18px 18px 0 0; border-bottom: 0;
     transform: translateY(102%);
   }
   .reader-scroll { padding: 4px 20px 40px; }
   #article h1.title { font-size: 33px; }
   #popover { display: none; }
+}
+
+@media (max-height: 620px) {
+  .brand-sub, .hint { display: none; }
+  .hud-top { padding: 6px 10px; width: min(300px, calc(100% - 72px)); }
+  .hud-top .brand-title { font-size: 19px; }
+  .hud-top .search { margin-top: 4px; }
+  .hud-legend { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  body.reading .brand { display: none; }
+  body.reading .search { margin-top: 0; }
+}
+@media (max-height: 480px) {
+  .brand, body.reading .spacing, body.reading .hud-legend { display: none; }
+  .hud-top .search { margin-top: 0; }
+  .hud-tools button { width: 32px; height: 32px; }
+}
+@media (max-width: 760px) and (max-height: 640px) {
+  body.reading .hud-tools { max-height: none; }
+  body.reading #reader { height: min(60vh, calc(100vh - 220px)); }
 }
 
 /* Embedded in the design comparison page */

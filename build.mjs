@@ -105,35 +105,114 @@ const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, 
 
 // --- Scripture references → links into the KJV source text
 const sourceOf = new Map(); // book name (lowercase) → { id, chapters }
+const sourceByBookId = new Map(); // book note id → { id, chapters }
 for (const n of notes) {
   const m = n.data.type === "source-text" && String(n.data.book || "").match(/\[\[([^\]|]+)/);
   if (m) sourceOf.set(m[1].toLowerCase(), { id: n.id });
 }
 for (const n of notes) {
   const src = n.data.type === "bible-book" && sourceOf.get(n.name.toLowerCase());
-  if (src) src.chapters = Number(n.data.chapters) || 150;
+  if (src) {
+    src.chapters = Number(n.data.chapters) || 150;
+    sourceByBookId.set(n.id, src);
+  }
 }
 if (sourceOf.has("psalms")) sourceOf.set("psalm", sourceOf.get("psalms"));
 if (sourceOf.has("song of solomon")) sourceOf.set("song of songs", sourceOf.get("song of solomon"));
 const bookAlt = [...sourceOf.keys()]
   .sort((a, b) => b.length - a.length)
-  .map((b) => b.replace(/ /g, "\\s+"))
+  .map((b) => b.replace(/ /g, "[ \\t]+"))
   .join("|");
-// Book C, Book C:V, Book C:V-V, Book C–C (en dash or hyphen)
-const REF = new RegExp(`\\b(${bookAlt})\\s+(\\d{1,3})(?::(\\d{1,3})(?:\\s*[-–]\\s*(\\d{1,3})(?!\\s*:))?|\\s*[-–]\\s*\\d{1,3}(?!\\s*:))?(?![\\d:])`, "gi");
+const NUM_BOOK_AFTER = "(?![ \\t]+(?:Samuel|Kings|Chronicles|Corinthians|Thessalonians|Timothy|Peter|John)\\b)";
+const LOC_PART = `(\\d{1,3})(?::(\\d{1,3})(?:[ \\t]*[-–][ \\t]*(\\d{1,3})${NUM_BOOK_AFTER}(?![ \\t]*:))?|[ \\t]*[-–][ \\t]*(\\d{1,3})${NUM_BOOK_AFTER}(?![ \\t]*:))?(?![\\d:]|,\\d{3}\\b)`;
+// Book C, Book C:V, Book C:V-V, Book C–C (en dash or hyphen), single-line only
+const REF = new RegExp(`\\b(${bookAlt})[ \\t]+${LOC_PART}`, "gi");
+const CONT_HEAD = new RegExp(`^([ \\t]+)${LOC_PART}(?![ \\t]+(?:chapters?|verses?|books?|psalms?|proverbs?|years?|days?|BC|AD|B\\.C\\.|A\\.D\\.)\\b)`, "i");
+const CONT_NEXT = new RegExp(`^(,[ \\t]+)${LOC_PART}`, "i");
 let refCount = 0;
 
+function makeVref(src, label, ch, v1, v2, c2) {
+  const c = Number(ch);
+  if (!src || c < 1 || c > src.chapters) return null;
+  if (c2 && (Number(c2) < c || Number(c2) > src.chapters)) return null;
+  const endV = v1 && v2 && Number(v2) >= Number(v1) ? v2 : null;
+  refCount++;
+  const target = v1 ? `${ch}:${v1}${endV ? "-" + endV : ""}` : ch;
+  return `<a class="vref" href="#/${src.id}/${target}" data-src="${src.id}" data-ref="${target}">${label}</a>`;
+}
+
+function consumeContinuations(src, str) {
+  let out = "", pos = 0;
+  while (pos < str.length) {
+    const tail = str.slice(pos);
+    const m = tail.match(CONT_NEXT);
+    if (!m) break;
+    const [full, sep, ch, v1, v2, c2] = m;
+    const after = tail.slice(full.length);
+    if (!v1 && !c2 && !/^(?:$|[.,;)\]\r\n]|[ \t]+(?:and|&)[ \t]+\d)/.test(after)) break;
+    const link = makeVref(src, full.slice(sep.length), ch, v1, v2, c2);
+    if (!link) break;
+    out += sep + link;
+    pos += full.length;
+  }
+  return [out, pos];
+}
+
+function linkPlainText(text, leadingSrc) {
+  let pos = 0, out = "";
+  if (leadingSrc) {
+    const m = text.match(CONT_HEAD);
+    if (m) {
+      const [full, sep, ch, v1, v2, c2] = m;
+      const after = text.slice(full.length);
+      const okBare = v1 || c2 || /^(?:$|[.,;:)\]\r\n?!]|[ \t]+(?:and|&|[-–]|to|through|in|where|when|which|that)\b)/i.test(after);
+      const link = okBare ? makeVref(leadingSrc, full.slice(sep.length), ch, v1, v2, c2) : null;
+      if (link) {
+        out += sep + link;
+        pos = full.length;
+        const [more, moreLen] = consumeContinuations(leadingSrc, text.slice(pos));
+        out += more;
+        pos += moreLen;
+      }
+    }
+  }
+  const rest = text.slice(pos);
+  REF.lastIndex = 0;
+  let cursor = 0, m;
+  while ((m = REF.exec(rest))) {
+    out += rest.slice(cursor, m.index);
+    const [full, book, ch, v1, v2, c2] = m;
+    const src = sourceOf.get(book.replace(/\s+/g, " ").toLowerCase());
+    const link = makeVref(src, full, ch, v1, v2, c2);
+    if (!link) {
+      out += full;
+      cursor = m.index + full.length;
+      continue;
+    }
+    out += link;
+    cursor = m.index + full.length;
+    const [more, moreLen] = consumeContinuations(src, rest.slice(cursor));
+    out += more;
+    cursor += moreLen;
+    REF.lastIndex = cursor;
+  }
+  out += rest.slice(cursor);
+  return out;
+}
+
 function linkScripture(html) {
+  let lastBookSrc = null;
   // Only touch text between tags, never inside an existing link
   return html.replace(/(<a\b[\s\S]*?<\/a>|<[^>]+>|\u0000\d+\u0000)|([^<\u0000]+)/g, (all, skip, text) => {
-    if (skip || !text) return all;
-    return text.replace(REF, (m, book, ch, v1, v2) => {
-      const src = sourceOf.get(book.replace(/\s+/g, " ").toLowerCase());
-      if (!src || Number(ch) < 1 || Number(ch) > src.chapters) return m;
-      refCount++;
-      const target = v1 ? `${ch}:${v1}${v2 ? "-" + v2 : ""}` : ch;
-      return `<a class="vref" href="#/${src.id}/${target}" data-src="${src.id}" data-ref="${target}">${m}</a>`;
-    });
+    if (skip) {
+      const wl = skip.match(/^<a\s+class="wl"\s+data-id="([^"]+)"/);
+      lastBookSrc = wl ? sourceByBookId.get(wl[1]) || null : null;
+      return all;
+    }
+    if (!text) return all;
+    const linked = linkPlainText(text, lastBookSrc);
+    lastBookSrc = null;
+    return linked;
   });
 }
 

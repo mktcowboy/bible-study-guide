@@ -69,7 +69,22 @@
     try { Object.defineProperty(window, "devicePixelRatio", { get: () => 2, configurable: true }); } catch {}
   }
   let G;
-  const radius = D.radius || ((n) => 1.8 + Math.sqrt(n.d) * 1.05);
+  const spread = $("#spread"), dotSize = $("#dot-size");
+  const radius = (n) => n.baseRadius * state.dotScale;
+  let bounds, fitFrame, userMoved = false, moving = false, motionTimer;
+  const labelHits = [], labelCandidates = [];
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+  function readSpacing() {
+    let saved;
+    try { saved = JSON.parse(store.get("bible-spacing")); } catch {}
+    for (const input of [spread, dotSize]) {
+      const v = saved?.[input.id];
+      if (Number.isFinite(v) && v >= +input.min && v <= +input.max) input.value = v;
+    }
+    state.spread = +spread.value;
+    state.dotScale = +dotSize.value;
+  }
   const sid = (x) => (typeof x === "object" ? x.id : x);
 
   // Same starting layout on every visit
@@ -84,20 +99,23 @@
   // Keeps dots from overlapping (grid-bucketed, so it stays cheap)
   function collideForce() {
     let nodes = [];
-    const f = () => {
-      const C = 36, grid = new Map();
+    const f = (_alpha, clearance = 1) => {
+      const scale = Math.sqrt(state.spread / 3);
+      // A linear gap overwhelms the fitted overview at the high end of Spread.
+      const gap = Math.min(3 * state.spread, (7.5 + state.spread * 0.5) * scale) * clearance;
+      const C = Math.ceil(2 * (gap + 18 * state.dotScale)), grid = new Map();
       for (const n of nodes) {
-        const key = Math.floor(n.x / C) + "," + Math.floor(n.y / C);
+        const key = Math.floor(n.x / C) * 65536 + Math.floor(n.y / C);
         (grid.get(key) || grid.set(key, []).get(key)).push(n);
       }
       for (const n of nodes) {
-        const gx = Math.floor(n.x / C), gy = Math.floor(n.y / C), rn = radius(n) + 2.5;
+        const gx = Math.floor(n.x / C), gy = Math.floor(n.y / C), rn = radius(n) + gap;
         for (let i = -1; i <= 1; i++)
           for (let j = -1; j <= 1; j++)
-            for (const m of grid.get(gx + i + "," + (gy + j)) || []) {
-              if (m.index <= n.index) continue;
+            for (const m of grid.get((gx + i) * 65536 + gy + j) || []) {
+              if (m.layoutIndex <= n.layoutIndex) continue;
               let dx = m.x - n.x, dy = m.y - n.y;
-              const min = rn + radius(m) + 2.5;
+              const min = rn + radius(m) + gap;
               let d2 = dx * dx + dy * dy;
               if (d2 >= min * min) continue;
               if (!d2) { dx = rand() - 0.5; dy = rand() - 0.5; d2 = dx * dx + dy * dy; }
@@ -111,33 +129,39 @@
     return f;
   }
 
-  function clusterForce() {
-    let nodes = [];
-    const f = (alpha) => {
-      if (state.local) return;
-      for (const n of nodes) {
-        const c = CLUSTERS[n.g] || [0, 0];
-        n.vx += (c[0] - n.x) * 0.22 * alpha;
-        n.vy += (c[1] - n.y) * 0.22 * alpha;
-      }
-    };
-    f.initialize = (ns) => (nodes = ns);
-    return f;
+  // Preserve the precomputed islands. Relax only crowded pairs, then use the
+  // extra axis of wide and tall screens without stretching dots or lettering.
+  function spaceOverview() {
+    const nodes = state.nodes.filter(n => n.x0 != null);
+    const scale = Math.sqrt(state.spread / 3);
+    const aspect = Math.max(0.5, Math.min(G.height() <= 480 ? 2.2 : 1.42, G.width() / G.height() / 1.24));
+    const sx = scale * Math.max(1, aspect), sy = scale * Math.max(1, 1 / aspect);
+    for (const n of nodes) {
+      n.x = n.x0 * sx;
+      n.y = n.y0 * sy;
+      n.vx = n.vy = 0;
+    }
+    // Ease off the clearance on the last passes to resolve tight pockets.
+    const separate = collideForce();
+    separate.initialize(nodes);
+    for (let i = 0; i < 8; i++) separate();
+    for (const clearance of [0.92, 0.83, 0.75]) separate(0, clearance);
   }
 
   function drawNode(n, ctx, k) {
+    if (n.x < bounds.left || n.x > bounds.right || n.y < bounds.top || n.y > bounds.bottom) return;
     const r = radius(n);
-    const sel = state.selected;
-    const focus = sel || state.hover;
+    const sel = state.focal;
+    const focus = state.hiNodes.size > 0;
     const lit = !focus || state.hiNodes.has(n.id);
     const color = state.colors[n.g] || "#999";
 
     const focal = n === sel || n === state.hover;
     if (D.drawNode) {
       // Designs only touch alpha and stroke style, and alpha is reset below, so skip save/restore per node
-      D.drawNode(n, ctx, k, { r, color, lit, focal, focus: !!focus, theme: state.theme });
+      D.drawNode(n, ctx, k, { r, color, lit, focal, focus, theme: state.theme });
     } else {
-      ctx.globalAlpha = lit ? 1 : 0.13;
+      ctx.globalAlpha = lit ? 1 : 0.18;
       if (focal) {
         ctx.beginPath();
         ctx.arc(n.x, n.y, r + 4 / k + 2, 0, 2 * Math.PI);
@@ -152,49 +176,133 @@
       ctx.fill();
     }
 
-    // Labels: big hubs at overview, more as you zoom in, always for the focus neighborhood
-    const showLabel =
-      n !== sel && n !== state.hover &&
-      (state.labels && (focus ? state.hiNodes.has(n.id) && (r * k > 3.2 || state.local) : r * k > 7.5));
-    if (showLabel && claimLabel(n, ctx, k, r)) drawLabel(n, ctx, k, r, lit);
     ctx.globalAlpha = 1;
+    if (!focal && state.labels && lit && (state.localSet || n.landmark || n.baseRadius * k > (focus ? 2.4 : 5))) {
+      labelCandidates.push(n);
+    }
   }
 
-  // Greedy label placement on a coarse screen-space grid; skip labels that would overlap
-  const labelGrid = new Map();
-  function claimLabel(n, ctx, k, r) {
-    const fs = Math.max(10.5, Math.min(15, 9 + r * 0.35));
-    ctx.font = `500 ${fs / k}px Inter, system-ui, sans-serif`;
-    const w = ctx.measureText(n.t).width * k + 6;
-    const x0 = n.x * k - w / 2, y0 = (n.y + r) * k + 2, x1 = x0 + w, y1 = y0 + fs + 2;
-    const C = 24, cells = [];
-    for (let gx = Math.floor(x0 / C); gx <= Math.floor(x1 / C); gx++)
-      for (let gy = Math.floor(y0 / C); gy <= Math.floor(y1 / C); gy++) {
-        const key = gx + "," + gy;
-        for (const b of labelGrid.get(key) || []) if (x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1]) return false;
-        cells.push(key);
-      }
-    const box = [x0, y0, x1, y1];
-    for (const key of cells) (labelGrid.get(key) || labelGrid.set(key, []).get(key)).push(box);
-    return true;
-  }
-
-  function drawLabel(n, ctx, k, r, lit) {
-    const focal = n === state.selected || n === state.hover;
-    const fs = Math.max(10.5, Math.min(15, 9 + r * 0.35)) / k;
-    ctx.font = `${focal ? 600 : 500} ${fs}px Inter, system-ui, sans-serif`;
+  // Draw in screen space so labels and their hit boxes stay in sync at any zoom.
+  function drawLabels(ctx, k) {
+    const dpr = devicePixelRatio;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.lineWidth = 3 / k;
+    ctx.lineWidth = 3;
     ctx.strokeStyle = state.bg;
-    ctx.globalAlpha = lit ? (focal ? 1 : 0.85) : 0.2;
-    ctx.strokeText(n.t, n.x, n.y + r + 2 / k);
     ctx.fillStyle = state.text;
-    ctx.fillText(n.t, n.x, n.y + r + 2 / k);
+    labelHits.length = 0;
+    const limit = Math.max(8, Math.min(50, Math.floor(G.width() * G.height() / 23500)));
+    // The remaining candidates already come in descending degree order.
+    const priority = new Set([state.hover, state.focal].filter(n => n && inGraph.has(n.id)));
+    for (const n of [...priority, ...labelCandidates]) {
+      if (labelHits.length >= limit) break;
+      const focal = priority.has(n);
+      const {x, y} = G.graph2ScreenCoords(n.x, n.y);
+      const fs = focal ? 14 : Math.min(14, 11 + n.baseRadius * 0.22);
+      ctx.font = (focal ? "600 " : "500 ") + fs + "px Inter, system-ui, sans-serif";
+      const width = Math.min(G.width() - 16, ctx.measureText(n.t).width);
+      const left = x - width / 2 - 5, right = x + width / 2 + 5;
+      const top = y + Math.max(2, radius(n) * k) + 1, bottom = top + fs + 7;
+      if (left < 0 || right > G.width() || top < 0 || bottom > G.height()) continue;
+      if (!focal && labelHits.some(b => b.focal && top < b.top && bottom > b.top - 20 && left < b.right && right > b.left)) continue;
+      if (labelHits.some(b => left < b.right && right > b.left && top < b.bottom && bottom > b.top)) continue;
+      ctx.globalAlpha = focal ? 1 : 0.9;
+      ctx.strokeText(n.t, x, top + 2, width);
+      ctx.fillText(n.t, x, top + 2, width);
+      labelHits.push({n, left, right, top, bottom, focal});
+    }
+    ctx.restore();
   }
 
-  function onEngineStop() {
-    if (state.pendingFit) { state.pendingFit = false; fitFocus(); }
+  // Pick by distance, independent of draw order. Never use an old hover for a tap.
+  function pickAt(x, y, touch) {
+    const label = labelHits.find(b => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom);
+    if (label) return {node: label.n, label: true};
+    const p = G.screen2GraphCoords(x, y), k = G.zoom();
+    let node = null, best = Infinity, next = Infinity;
+    for (const n of G.graphData().nodes) {
+      const d2 = ((n.x - p.x) ** 2 + (n.y - p.y) ** 2) * k * k;
+      if (d2 > (Math.max(1, radius(n) * k) + (touch ? 14 : 5)) ** 2) continue;
+      if (d2 < best) { next = best; best = d2; node = n; }
+      else if (d2 < next) next = d2;
+    }
+    return {node, ambiguous: touch && Math.sqrt(next) - Math.sqrt(best) < 4};
+  }
+
+  function hover(n) {
+    if (state.hover === n) return;
+    clearTimeout(state.prefetchTimer);
+    if (n) state.prefetchTimer = setTimeout(() => loadNote(n.id).catch(() => {}), 120);
+    state.hover = n;
+    $("#graph").style.cursor = n ? "pointer" : "";
+    highlight();
+  }
+
+  function bindPointer(el) {
+    let press, hoverFrame;
+    const cancel = () => {
+      press = null;
+      G.enablePanInteraction(true);
+      cancelAnimationFrame(hoverFrame);
+      hover(null);
+    };
+    el.addEventListener("wheel", () => { takeCamera(); cancel(); }, {capture: true, passive: true});
+    el.addEventListener("pointerdown", e => {
+      if (e.button !== 0) return;
+      takeCamera();
+      cancelAnimationFrame(hoverFrame);
+      if (!e.isPrimary) { cancel(); return; }
+      const touch = e.pointerType !== "mouse", x = e.clientX, y = e.clientY;
+      const hit = pickAt(x, y, touch);
+      const drag = !touch && !hit.label && hit.node;
+      press = {x, y, touch, drag, hit, id: e.pointerId};
+      if (drag) {
+        G.enablePanInteraction(false);
+        e.target.setPointerCapture(e.pointerId);
+        press.x0 = drag.x;
+        press.y0 = drag.y;
+      }
+    });
+    el.addEventListener("pointermove", e => {
+      if (!press) {
+        if (!e.buttons && e.pointerType === "mouse") {
+          cancelAnimationFrame(hoverFrame);
+          hoverFrame = requestAnimationFrame(() => hover(pickAt(e.clientX, e.clientY, false).node));
+        }
+        return;
+      }
+      if (press.id !== e.pointerId) return;
+      const dx = e.clientX - press.x, dy = e.clientY - press.y;
+      if (!press.moved && Math.hypot(dx, dy) < (press.touch ? 8 : 3)) return;
+      press.moved = true;
+      hover(null);
+      if (press.drag) {
+        press.drag.x = press.x0 + dx / G.zoom();
+        press.drag.y = press.y0 + dy / G.zoom();
+        inMotion();
+        refresh();
+      }
+    });
+    el.addEventListener("pointercancel", cancel);
+    el.addEventListener("pointerleave", () => { if (!press?.drag) cancel(); });
+    el.addEventListener("pointerup", e => {
+      if (!press || e.pointerId !== press.id) return;
+      const {hit, moved} = press;
+      cancel();
+      if (moved) return;
+      if (!hit.node) { if (state.selected) go(""); return; }
+      if (hit.ambiguous && G.zoom() < 4) {
+        centerInArea(hit.node, Math.min(6, G.zoom() * 3), 240);
+      } else go(hit.node.id);
+    });
+  }
+
+  function inMotion() {
+    moving = true;
+    clearTimeout(motionTimer);
+    motionTimer = setTimeout(() => { moving = false; refresh(); }, 125);
   }
 
   function initGraph() {
@@ -204,82 +312,54 @@
       .nodeId("id")
       .nodeLabel(() => "")
       .nodeCanvasObject(drawNode)
-      .nodePointerAreaPaint((n, color, ctx) => {
-        ctx.fillStyle = color;
-        ctx.beginPath();
-        ctx.arc(n.x, n.y, radius(n) + 2, 0, 2 * Math.PI);
-        ctx.fill();
-      })
-      .linkColor((l) => (state.hiLinks.has(l) ? state.edgeHi : state.selected || state.hover ? state.edgeDim : state.edge))
-      .linkWidth((l) => (state.hiLinks.has(l) ? 1.3 : 0.5))
+      .enablePointerInteraction(false)
+      .enableNodeDrag(false)
+      .minZoom(0.02).maxZoom(8)
       .d3VelocityDecay(0.38)
-      .warmupTicks(160)
-      .cooldownTime(4000)
-      .onNodeHover((n) => {
-        // Hovering a star for a moment starts loading its note, so the click opens instantly
-        clearTimeout(state.prefetchTimer);
-        if (n) state.prefetchTimer = setTimeout(() => loadNote(n.id).catch(() => {}), 120);
-        state.hover = n || null;
-        el.style.cursor = n ? "pointer" : "";
-        if (!state.selected) highlight(n);
-        else refresh();
-      })
-      .onNodeClick((n) => go(n.id))
-      .onBackgroundClick(() => { if (state.selected) go(""); })
+      .warmupTicks(0).cooldownTicks(0)
+      .onZoom(() => { inMotion(); wakeGraph(500); })
       .onRenderFramePre((ctx, k) => {
-        labelGrid.clear();
+        const a = G.screen2GraphCoords(-48, -48), b = G.screen2GraphCoords(G.width() + 48, G.height() + 48);
+        bounds = {left: a.x, right: b.x, top: a.y, bottom: b.y};
+        labelCandidates.length = 0;
+        state.focal = activeGraphNode(state.selected);
         if (D.drawBackground) { ctx.save(); D.drawBackground(ctx, k, designApi()); ctx.restore(); }
         if (D.drawLinks) {
           ctx.save();
           D.drawLinks(ctx, k, {
-            links: G.graphData().links, hiLinks: state.hiLinks, dim: !!(state.selected || state.hover),
+            bounds, moving, links: G.graphData().links, hiLinks: state.hiLinks, dim: state.hiNodes.size > 0,
             edge: state.edge, edgeDim: state.edgeDim, edgeHi: state.edgeHi, theme: state.theme,
           });
           ctx.restore();
         }
         if (D.clusterLabels !== false) drawClusterLabels(ctx, k);
       })
-      .onRenderFramePost((ctx, k) => {
-        for (const n of [state.selected, state.hover]) {
-          if (n && n.x != null && inGraph.has(n.id)) {
-            drawLabel(n, ctx, k, radius(n), true);
-            ctx.globalAlpha = 1;
-          }
-        }
-      })
-      .onEngineStop(onEngineStop);
-
-    G.d3Force("charge").strength(-26).distanceMax(150);
-    // Links inside a category hold tight; cross-category links barely pull, so islands stay distinct
-    G.d3Force("link")
-      .distance((l) => (l.source.g === l.target.g ? 26 : 60))
-      .strength((l) => {
-        const w = 1 / Math.sqrt(Math.min(state.adj.get(l.source.id).size, state.adj.get(l.target.id).size));
-        return state.local ? 0.7 * w : l.source.g === l.target.g ? 0.45 * w : 0.035 * w;
+      .onRenderFramePost(drawLabels)
+      .linkVisibility(false)
+      .onEngineStop(() => {
+        if (state.pendingFit && !userMoved) fitFocus(350);
+        if (state.localSet) G.warmupTicks(0);
+        state.pendingFit = false;
       });
-    G.d3Force("cluster", clusterForce());
+
     G.d3Force("collide", collideForce());
-
-    if (D.drawLinks) {
-      // The design draws every link in a few batched paths (see onRenderFramePre)
-      G.linkVisibility(false);
-    } else if (D.drawLink) {
-      G.linkCanvasObjectMode(() => "replace").linkCanvasObject((l, ctx, k) => {
-        if (l.source.x == null) return;
-        const hi = state.hiLinks.has(l);
-        ctx.save();
-        D.drawLink(l, ctx, k, {
-          hi, dim: !hi && !!(state.selected || state.hover),
-          color: hi ? state.edgeHi : state.edge,
-          sourceColor: state.colors[l.source.g], targetColor: state.colors[l.target.g],
-          theme: state.theme,
-        });
-        ctx.restore();
-      });
-    }
-
-    const size = () => G.width(innerWidth).height(innerHeight);
-    addEventListener("resize", size);
+    bindPointer(el);
+    const size = () => {
+      const w = el.clientWidth || document.documentElement.clientWidth || innerWidth;
+      const h = el.clientHeight || document.documentElement.clientHeight || innerHeight;
+      if (w === G.width() && h === G.height() && state.ready) return;
+      G.width(w).height(h);
+      if (state.ready && !userMoved) {
+        if (!state.localSet) spaceOverview();
+        fitFocus(0, state.selected && state.hiNodes.size ? state.hiNodes : null);
+      }
+      wakeGraph(600);
+    };
+    if (typeof ResizeObserver !== "undefined") new ResizeObserver(size).observe(el);
+    else addEventListener("resize", size);
+    if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => {
+      document.body.style.setProperty("--legend-height", $("#legend").offsetHeight + "px");
+    }).observe($("#legend"));
     size();
   }
 
@@ -301,6 +381,8 @@
     const links = state.links.filter((l) => inGraph.has(sid(l.source)) && inGraph.has(sid(l.target)));
     // Resolve ends to node objects ourselves: designs with a static layout switch the link force off
     for (const l of links) { l.source = state.byId.get(sid(l.source)); l.target = state.byId.get(sid(l.target)); }
+    labelHits.length = 0;
+    if (state.hover && !inGraph.has(state.hover.id)) state.hover = null;
     G.graphData({ nodes, links });
   }
 
@@ -321,75 +403,184 @@
     if ("letterSpacing" in ctx) ctx.letterSpacing = `${2.4 / k}px`;
     for (const [g, b] of Object.entries(box)) {
       if (b.c < 4) continue;
-      ctx.globalAlpha = 0.75 * a * (state.selected || state.hover ? 0.35 : 1);
+      ctx.globalAlpha = 0.75 * a * (state.hiNodes.size ? 0.35 : 1);
       ctx.fillStyle = state.colors[g];
       ctx.fillText(g.toUpperCase(), b.x / b.c, b.y0 - 14 / k);
     }
     ctx.restore();
   }
 
-  function highlight(n) {
+  let idleTimer;
+  function wakeGraph(ms = 1200) {
+    if (!G) return;
+    G.resumeAnimation();
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => G.pauseAnimation(), ms);
+  }
+
+  function activeGraphNode(n) {
+    if (!n) return null;
+    if (inGraph.has(n.id)) return n;
+    if (n.g === "Source Text") {
+      const book = [...(state.adj.get(n.id) || [])].map((id) => state.byId.get(id)).find((x) => x && x.g === "Books");
+      if (book && inGraph.has(book.id)) return book;
+    }
+    return null;
+  }
+
+  function highlight() {
     state.hiNodes.clear();
     state.hiLinks.clear();
-    if (n && inGraph.has(n.id)) {
-      state.hiNodes.add(n.id);
-      for (const l of state.linksOf.get(n.id) || []) {
+    const focal = activeGraphNode(state.hover) || activeGraphNode(state.selected);
+    if (focal) {
+      state.hiNodes.add(focal.id);
+      for (const l of state.linksOf.get(focal.id) || []) {
+        const a = sid(l.source), b = sid(l.target);
+        if (!inGraph.has(a) || !inGraph.has(b)) continue;
         state.hiLinks.add(l);
-        state.hiNodes.add(sid(l.source));
-        state.hiNodes.add(sid(l.target));
+        state.hiNodes.add(a);
+        state.hiNodes.add(b);
       }
     }
     refresh();
   }
 
   function refresh() {
-    if (G) G.linkWidth(G.linkWidth());
+    if (G) {
+      wakeGraph(800);
+      G.linkWidth(G.linkWidth());
+    }
   }
 
-  // Keep the focused node clear of the reader panel
-  function readerOffset() {
-    if (!document.body.classList.contains("reading")) return [0, 0];
-    if (innerWidth <= 760) return [0, innerHeight * 0.39];
-    return [($("#reader").offsetWidth + 12) / 2, 0];
+  // A single cancellable fit. Input always wins over an in-progress camera move.
+  function takeCamera() {
+    userMoved = true;
+    state.pendingFit = false;
+    cancelAnimationFrame(fitFrame);
   }
 
-  // Zoom to a set of nodes, framed inside whatever part of the screen the reader leaves free
-  function fitFocus(ms = 700, only) {
-    const ns = only ? G.graphData().nodes.filter((n) => only.has(n.id)) : G.graphData().nodes;
+  function moveCamera(x, y, k, ms) {
+    cancelAnimationFrame(fitFrame);
+    const start = performance.now(), from = G.centerAt(), z = G.zoom();
+    const step = now => {
+      const t = !ms || reducedMotion.matches ? 1 : Math.max(0, Math.min(1, (now - start) / ms));
+      const f = 1 - (1 - t) ** 3;
+      G.zoom(z + (k - z) * f).centerAt(from.x + (x - from.x) * f, from.y + (y - from.y) * f);
+      if (t < 1) fitFrame = requestAnimationFrame(step);
+    };
+    step(start);
+    wakeGraph(ms + 300);
+  }
+
+  function graphArea() {
+    const w = G.width(), h = G.height(), mobile = w <= 760;
+    const reading = document.body.classList.contains("reading");
+    const right = w - (reading && !mobile ? $("#reader").offsetWidth + 12 : 0);
+    const bottom = reading && mobile ? h - $("#reader").offsetHeight : h;
+    const top = mobile || reading || w < 1150 || h < 620 ? $(".hud-top").offsetTop + $(".hud-top").offsetHeight + 6 : 28;
+    const legend = $("#legend").offsetHeight;
+    const end = bottom - (legend ? legend + $(".spacing").offsetHeight + 42 : 10);
+    const width = right - (mobile && !reading ? 24 : 84);
+    return {x: (mobile && !reading ? w : right - 52) / 2, y: (top + end) / 2,
+            width: Math.max(40, width), height: Math.max(40, end - top)};
+  }
+
+  function centerInArea(point, k, ms) {
+    const area = graphArea();
+    moveCamera(point.x + (G.width() / 2 - area.x) / k, point.y + (G.height() / 2 - area.y + 8) / k, k, ms);
+  }
+
+  function fitFocus(ms = 400, only) {
+    const ns = only ? G.graphData().nodes.filter(n => only.has(n.id)) : G.graphData().nodes;
     if (!ns.length) return;
+    userMoved = false;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const n of ns) {
       const r = radius(n);
       x0 = Math.min(x0, n.x - r); x1 = Math.max(x1, n.x + r);
-      y0 = Math.min(y0, n.y - r); y1 = Math.max(y1, n.y + r + 14);
+      y0 = Math.min(y0, n.y - r); y1 = Math.max(y1, n.y + r);
     }
-    const [dx, dy] = readerOffset();
-    const W = innerWidth - dx * 2, H = innerHeight - dy * 2, pad = innerWidth <= 760 ? 24 : 70;
-    const k = Math.max(0.08, Math.min(2.4, (W - pad * 2) / (x1 - x0 || 1), (H - pad * 2) / (y1 - y0 || 1)));
-    G.zoom(k, ms);
-    G.centerAt((x0 + x1) / 2 + dx / k, (y0 + y1) / 2 + dy / k, ms);
+    const area = graphArea();
+    const focus = only && activeGraphNode(state.selected);
+    // A distant connection can shrink the whole map into a thumbnail above
+    // the phone reader. Center the note instead. Fit still shows the full map.
+    const detail = 0.7 / Math.sqrt(state.spread / 3);
+    const k = Math.max(0.02, Math.min(2.4, area.width / (x1 - x0 || 1), (area.height - 18) / (y1 - y0 || 1)));
+    if (focus && !state.localSet && k < detail) {
+      centerInArea(focus, detail, ms);
+    } else {
+      centerInArea({x: (x0 + x1) / 2, y: (y0 + y1) / 2}, k, ms);
+    }
+  }
+
+  function changeSpacing() {
+    const oldSpread = state.spread;
+    state.spread = +spread.value;
+    state.dotScale = +dotSize.value;
+    store.set("bible-spacing", JSON.stringify({spread: state.spread, "dot-size": state.dotScale}));
+    const area = graphArea(), center = G.centerAt(), k = G.zoom();
+    const target = G.screen2GraphCoords(area.x, area.y);
+    const distance = n => (n.x - target.x) ** 2 + (n.y - target.y) ** 2;
+    let anchor = activeGraphNode(state.selected);
+    if (anchor) {
+      const p = G.graph2ScreenCoords(anchor.x, anchor.y);
+      if (Math.abs(p.x - area.x) > area.width / 2 || Math.abs(p.y - area.y) > area.height / 2) anchor = null;
+    }
+    if (!anchor && userMoved) {
+      for (const n of G.graphData().nodes) if (!anchor || distance(n) < distance(anchor)) anchor = n;
+    }
+    const x = anchor?.x, y = anchor?.y;
+    if (state.localSet) {
+      const factor = Math.sqrt(state.spread / oldSpread);
+      for (const id of state.localSet) {
+        const n = state.byId.get(id);
+        n.x *= factor;
+        n.y *= factor;
+      }
+    } else spaceOverview();
+    if (anchor) moveCamera(center.x + anchor.x - x, center.y + anchor.y - y, k, 0);
+    else fitFocus(0);
+    refresh();
   }
 
   function enterLocal(n) {
-    state.localSet = new Set([n.id, ...state.adj.get(n.id)]);
+    if (!state.localSet) state.overviewHidden = new Set(state.hidden);
+    state.localSet = new Set([n.id, ...(state.adj.get(n.id) || [])]);
     for (const id of state.localSet) state.hidden.delete(state.byId.get(id).g);
     renderLegend();
-    syncData();
-    G.d3ReheatSimulation();
+    userMoved = false;
     state.pendingFit = true;
-    for (const t of [300, 1200, 2600, 4500]) setTimeout(() => { if (state.local && state.selected === n) fitFocus(500); }, t);
+    // Only simulate this neighborhood. Finish before fitting so late ticks can't
+    // move the target once the reader is using the camera.
+    G.d3Force("charge").distanceMax(360 * state.spread);
+    G.warmupTicks(80).cooldownTicks(0);
+    syncData();
+    highlight();
+    wakeGraph();
   }
 
   function exitLocal() {
+    if (!state.localSet) return;
     state.localSet = null;
+    state.hidden = state.overviewHidden;
+    if (state.selected && state.selected.g !== "Source Text") state.hidden.delete(state.selected.g);
+    renderLegend();
+    state.pendingFit = false;
+    spaceOverview();
+    G.warmupTicks(0).cooldownTicks(0);
     syncData();
+    highlight();
   }
 
   function setLocal(on) {
     state.local = on;
     $("#btn-local").setAttribute("aria-pressed", on);
-    if (on && state.selected) enterLocal(state.selected);
-    else if (!on) { exitLocal(); if (state.selected) { highlight(state.selected); fitFocus(700, state.hiNodes); } }
+    const target = activeGraphNode(state.selected);
+    if (on && target) enterLocal(target);
+    else if (!on && state.localSet) {
+      exitLocal();
+      fitFocus(400, state.hiNodes.size ? state.hiNodes : null);
+    }
     refresh();
   }
 
@@ -415,7 +606,12 @@
         else state.hidden.add(g);
         renderLegend();
         syncData();
-        if (!state.local) setTimeout(() => fitFocus(600), 900);
+        highlight();
+        if (!userMoved) fitFocus();
+        else if (!G.graphData().nodes.some(n => {
+          const p = G.graph2ScreenCoords(n.x, n.y);
+          return p.x >= 0 && p.x <= G.width() && p.y >= 0 && p.y <= G.height();
+        })) fitFocus();
       };
       el.appendChild(b);
     }
@@ -440,7 +636,7 @@
 
   async function openReader(n, ref) {
     const art = $("#article");
-    if (state.rendered === n.id && art.querySelector(".meta, h2, p")) { jumpToRef(ref); return; }
+    if (state.rendered === n.id && art.querySelector(".meta, h2, p")) { jumpToRef(ref, false); return; }
     state.rendered = null;
     const color = state.colors[n.g];
     $("#crumbs").innerHTML = `<span class="dot" style="background:${color}"></span><b>${escapeHtml(n.g)}</b>${n.f ? " · " + escapeHtml(n.f) : ""}`;
@@ -465,7 +661,6 @@
     }
     for (const a of art.querySelectorAll('a[href^="http"]')) { a.target = "_blank"; a.rel = "noopener"; }
     state.rendered = n.id;
-    jumpToRef(ref);
 
     const chips = (ids) =>
       ids
@@ -480,15 +675,17 @@
       (back.length ? `<h3>Linked from · ${back.length}</h3><div class="list">${chips(back)}</div>` : "") +
       (outIds.length ? `<h3>Links to · ${outIds.length}</h3><div class="list">${chips(outIds)}</div>` : "") +
       (note.tags.length ? `<h3>Tags</h3><div class="list tags">${note.tags.map((t) => `<span>#${escapeHtml(t)}</span>`).join("")}</div>` : "");
+    jumpToRef(ref, true);
   }
 
   // Scroll the reader to a verse ("24:46-49") or chapter ("22") and highlight it
-  function jumpToRef(ref) {
+  function jumpToRef(ref, instant = false) {
     const art = $("#article"), scroller = $("#reader-scroll");
     for (const el of art.querySelectorAll(".hl")) el.classList.remove("hl");
     if (!ref) return;
-    const [, c, v1, v2] = ref.match(/^(\d+)(?::(\d+)(?:-(\d+))?)?$/) || [];
+    const [, c, v1, rawV2] = ref.match(/^(\d+)(?::(\d+)(?:-(\d+))?)?$/) || [];
     if (!c) return;
+    const v2 = rawV2 && Number(rawV2) >= Number(v1) ? rawV2 : null;
     const anchor = art.querySelector(v1 ? `#v-${c}-${v1}` : `#c-${c}`);
     if (!anchor) return;
     let first = v1 ? anchor.parentElement : anchor.nextElementSibling || anchor;
@@ -499,8 +696,16 @@
         if (p === end || p.tagName === "H2") break;
       }
     } else first.classList.add("hl");
-    const top = first.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
-    scroller.scrollTo({ top: Math.max(0, top - 90), behavior: "smooth" });
+    const scroll = (behavior) => {
+      const top = first.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+      const dist = Math.abs(top - 90 - scroller.scrollTop);
+      scroller.scrollTo({ top: Math.max(0, top - 90), behavior: dist > 4000 ? "instant" : behavior });
+    };
+    scroll(instant ? "instant" : "smooth");
+    if (instant && document.fonts?.ready) {
+      const expected = state.rendered;
+      document.fonts.ready.then(() => { if (state.rendered === expected && first.isConnected) scroll("instant"); });
+    }
   }
 
   function closeReader() {
@@ -517,18 +722,29 @@
     const id = currentId();
     const n = state.byId.get(id) || null;
     const prev = state.selected;
+    state.hover = null;
     state.selected = n;
     hidePopover();
     if (n && prev && prev !== n) state.cameFrom = prev;
     $("#btn-back").hidden = !(n && state.cameFrom && state.cameFrom !== n);
     if (!n) {
-      highlight(state.hover);
+      highlight();
+      if (state.localSet) exitLocal();
+      state.rendered = null;
+      if (id) {
+        $("#crumbs").innerHTML = `<b>Not found</b>`;
+        $("#article").innerHTML = `<h1 class="title">Note not found</h1><p>No study note matches <code>${escapeHtml(id)}</code>. Try searching above or start from the <a href="#/index" class="wl" data-id="index">Study Guide Index</a>.</p>`;
+        $("#connections").innerHTML = "";
+        document.body.classList.add("reading");
+        $("#reader").hidden = false;
+        $("#reader-scroll").scrollTop = 0;
+        document.title = "Not Found · Bible Study Graph";
+        return;
+      }
       closeReader();
-      if (state.local && prev) exitLocal();
-      if (prev) setTimeout(() => fitFocus(800), 380);
+      fitFocus();
       document.title = "Bible Study Graph";
       state.cameFrom = null;
-      state.rendered = null;
       return;
     }
     const ref = currentRef();
@@ -536,22 +752,21 @@
     document.title = `${n.t} · Bible Study Graph`;
     // Source text stays out of the sky; light up its book instead
     if (n.g === "Source Text" && state.hidden.has(n.g)) {
-      const book = [...state.adj.get(n.id)].map((id) => state.byId.get(id)).find((x) => x.g === "Books");
-      highlight(book && inGraph.has(book.id) ? book : null);
+      if (state.localSet && !activeGraphNode(n)) exitLocal();
+      highlight();
       openReader(n, ref);
+      const book = activeGraphNode(n);
+      if (state.local && book && !state.localSet) enterLocal(book);
+      else if (state.hiNodes.size) fitFocus(400, state.hiNodes);
       return;
     }
+    if (state.localSet && !state.localSet.has(n.id)) exitLocal();
     if (state.hidden.has(n.g)) { state.hidden.delete(n.g); renderLegend(); syncData(); }
-    if (state.local) {
-      if (prev && !state.localSet?.has(n.id)) exitLocal();
-      highlight(n);
-      openReader(n, ref);
-      if (n.g !== "Home") enterLocal(n);
-    } else {
-      highlight(n);
-      openReader(n, ref);
-      if (inGraph.has(n.id)) requestAnimationFrame(() => fitFocus(750, state.hiNodes));
-    }
+    highlight();
+    openReader(n, ref);
+    const target = activeGraphNode(n);
+    if (state.local && target) enterLocal(target);
+    else if (target) fitFocus(400, state.hiNodes);
   }
 
   // ---------- Search ----------
@@ -661,7 +876,8 @@
       let note;
       try { note = await loadNote(a.dataset.src); } catch { return; }
       if (hoverLink !== a) return;
-      const [, c, v1, v2] = a.dataset.ref.match(/^(\d+)(?::(\d+)(?:-(\d+))?)?$/) || [];
+      const [, c, v1, rawV2] = a.dataset.ref.match(/^(\d+)(?::(\d+)(?:-(\d+))?)?$/) || [];
+      const v2 = rawV2 && Number(rawV2) >= Number(v1) ? rawV2 : null;
       const from = Number(v1 || 1), to = Math.min(v1 ? Number(v2 || v1) : 3, from + 5);
       const verses = [];
       for (let v = from; v <= to; v++) {
@@ -670,7 +886,9 @@
       }
       if (!verses.length) return;
       const more = v1 && v2 && Number(v2) > to ? " …" : !v1 ? " …" : "";
-      $("#popover").innerHTML = `<div class="p-title">${escapeHtml(a.textContent)}</div><div class="p-sub">King James Version${v1 ? "" : " · opening verses"}</div><div class="p-body verse">${verses.join(" ")}${more}</div>`;
+      const bookName = state.byId.get(a.dataset.src)?.t.replace(/\s*\(KJV Source\)$/i, "");
+      const label = /^\d/.test(a.textContent.trim()) && bookName ? `${bookName} ${a.textContent.trim()}` : a.textContent;
+      $("#popover").innerHTML = `<div class="p-title">${escapeHtml(label)}</div><div class="p-sub">King James Version${v1 ? "" : " · opening verses"}</div><div class="p-body verse">${verses.join(" ")}${more}</div>`;
       placePopover(a);
     }, 220);
   }
@@ -720,15 +938,27 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.target.matches("input, textarea")) return;
-      if (e.key === "/" || (e.key === "k" && (e.metaKey || e.ctrlKey))) { e.preventDefault(); q.focus(); q.select(); }
-      else if (e.key === "Escape" && state.selected) go("");
-      else if (e.key === "l") setLocal(!state.local);
+      if ((e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) || (e.key === "k" && (e.metaKey || e.ctrlKey))) {
+        e.preventDefault(); q.focus(); q.select();
+      } else if (e.key === "Escape" && (state.selected || currentId())) go("");
+      else if (e.key === "l" && !e.metaKey && !e.ctrlKey && !e.altKey) setLocal(!state.local);
     });
 
     $("#btn-close").onclick = () => go("");
     $("#btn-home").onclick = () => go("index");
     $("#btn-local").onclick = () => setLocal(!state.local);
     $("#btn-fit").onclick = () => fitFocus();
+    let spacingFrame;
+    const updateSpacing = () => {
+      cancelAnimationFrame(spacingFrame);
+      spacingFrame = requestAnimationFrame(changeSpacing);
+    };
+    spread.oninput = dotSize.oninput = updateSpacing;
+    $("#spacing-reset").onclick = () => {
+      spread.value = spread.defaultValue;
+      dotSize.value = dotSize.defaultValue;
+      updateSpacing();
+    };
     $("#btn-labels").setAttribute("aria-pressed", state.labels);
     $("#btn-labels").onclick = () => {
       state.labels = !state.labels;
@@ -764,7 +994,7 @@
     for (const n of state.nodes) {
       state.byId.set(n.id, n);
       state.adj.set(n.id, new Set());
-      if (state.prelaid && n.x != null) continue;
+      if (state.prelaid && n.x != null) { n.x0 = n.x; n.y0 = n.y; continue; }
       const c = CLUSTERS[n.g] || [0, 0];
       const a = rand() * 2 * Math.PI, d = Math.sqrt(rand()) * 160;
       n.x = c[0] + Math.cos(a) * d;
@@ -781,6 +1011,15 @@
     $("#stat-notes").textContent = state.nodes.length.toLocaleString();
     $("#stat-links").textContent = state.links.length.toLocaleString();
 
+    readSpacing();
+    const groups = new Set();
+    for (const [i, n] of state.nodes.entries()) {
+      n.layoutIndex = i;
+      n.baseRadius = D.radius ? D.radius(n) : 1.8 + Math.sqrt(n.d) * 1.05;
+      n.landmark = i < 32 || !groups.has(n.g);
+      groups.add(n.g);
+      if (n.x0 == null && n.g !== "Home") { n.x0 = n.x; n.y0 = n.y; }
+    }
     initGraph();
     document.documentElement.dataset.design = designName;
     if (new URLSearchParams(location.search).has("embed")) document.documentElement.dataset.embed = "";
@@ -788,18 +1027,12 @@
     applyTheme(D.theme || "dark");
     if (D.setup) D.setup(designApi());
     bindUI();
-    if (state.prelaid) {
-      // Draw the shipped layout as-is, then restore normal physics for filters and local view
-      G.warmupTicks(0).cooldownTicks(0);
-      G.onEngineStop(() => {
-        G.warmupTicks(160).cooldownTicks(Infinity).onEngineStop(onEngineStop);
-        onEngineStop();
-      });
-    }
+    spaceOverview();
     syncData();
+    state.ready = true;
     fitFocus(0);
-    if (currentId()) setTimeout(route, 300);
-    else state.pendingFit = true;
+    wakeGraph(1500);
+    if (currentId()) route();
     showLanding();
   }
 
