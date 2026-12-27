@@ -55,6 +55,42 @@ It is then served at `/quartz/` alongside the star graph.
 
 Edit notes in the Obsidian vault (the `Bible-Vault` repo), then run `scripts/sync_to_guide.sh` there. It mirrors `Bible/` into this repo's `content/`. Review the diff here, then commit and push. The GitHub Action rebuilds and redeploys automatically.
 
+## Change Log
+
+_Newest entries on top. Add a dated line whenever content, data, styling, or sync logic changes._
+
+### 2026-12-26
+- Added this Change Log section to `README.md`.
+
+### 2026-12-17
+- Added **Spread** and **Dot size** graph spacing sliders (with `localStorage` persistence and Reset) to the star-graph HUD, plus responsive layout refinements for narrow and short viewports.
+- Reworked overview spacing, screen-space label rendering/hit testing, touch picking, cancellable camera fits, and slightly brighter link edges in `app/designs/constellation.js`.
+- Tightened scripture-reference auto-linking in `build.mjs` and `quartz-site/link-verses.mjs` to avoid false matches across line breaks or numbered book names, and added multi-reference continuation linking after book links.
+
+### 2026-10-26
+- Restored the **Quartz Wiki** site at `/quartz/` alongside the Star Graph, built from `content/` on every push via `.github/workflows/deploy.yml`.
+- Added automatic scripture-reference linking to KJV source text verses on both sites (`quartz-site/link-verses.mjs` keeps verse links out of the Quartz graph and backlinks).
+
+### 2026-10-23
+- Precomputed the settled Constellation overview layout at build time (`tools/layout.mjs` and `tools/d3-force.mjs` invoked by `build.mjs`) so the browser renders immediately without running ~400 simulation ticks on load; added `graph.json` preloading and deferred script loading.
+
+### 2026-10-20
+- Replaced the Quartz-only build with the custom, zero-dependency **Star Graph** single-page app (`app/`, `build.mjs`), with `app/404.html` redirecting legacy Quartz URLs.
+- Added the overview landing card, ink-on-parchment light theme, always-dark initial opening, short "Start here" toolbar tour, and content-hashed asset URLs for cache busting.
+
+### 2026-10-19
+- Synced vault updates from `Bible-Vault`: Words of Christ hub (`06 Quotes/`, 2,029 red-letter sayings), dedicated Holy Trinity folder under `02 People/`, and inline red-letter highlighting in New Testament KJV source text.
+- Fixed three broken wikilinks (`Day of the LORD` casing and home Index link) and added the `Last updated` section to `README.md`.
+
+### 2026-09-23
+- Refreshed Quartz build cache files.
+
+### 2026-06-17
+- Renamed KJV source text files from `<Book> (KJV Source).md` to `<Book>.md` and removed redundant `Source Text` links from the 66 book notes.
+
+### 2026-06-09
+- Initial publish of the Obsidian Bible study vault with Quartz 4 to GitHub Pages, plus giscus comments and a feedback footer link.
+
 ---
 
 The KJV text is public domain.
